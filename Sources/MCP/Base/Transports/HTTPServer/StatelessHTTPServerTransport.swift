@@ -7,6 +7,8 @@ import Logging
 /// - No session management (no `Mcp-Session-Id` header)
 /// - POST requests receive direct JSON responses (no SSE streaming)
 /// - GET and DELETE requests return 405 Method Not Allowed
+/// - A request of the server to the client (for example an elicitation or sampling) fails with an
+///   error, because there is no stream for it
 ///
 /// ## Usage
 ///
@@ -103,8 +105,9 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
     /// Routes outgoing server messages to the appropriate waiting HTTP handler.
     ///
     /// - Responses are matched by JSON-RPC ID and delivered to the waiting `handleRequest` call.
-    /// - Notifications and server-initiated requests are logged and dropped
-    ///   (no streaming channel available in stateless mode).
+    /// - Notifications are logged and dropped (no streaming channel available in stateless mode).
+    /// - A request of the server (for example an elicitation) throws an error. No client can get
+    ///   it, so no answer can come.
     public func send(_ data: Data) async throws {
         guard !terminated else {
             throw MCPError.connectionClosed
@@ -133,10 +136,10 @@ public actor StatelessHTTPServerTransport: Transport, HTTPContextProviding {
             )
 
         case .request(_, let method):
-            logger.debug(
-                "Server-initiated request dropped in stateless mode (no GET SSE stream)",
-                metadata: ["method": "\(method)"]
-            )
+            throw MCPError.internalError(
+                "StatelessHTTPServerTransport cannot send the server request '\(method)' to the client: "
+                    + "it answers with one JSON object and has no stream. "
+                    + "Use StatefulHTTPServerTransport for requests of the server.")
         }
     }
 

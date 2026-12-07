@@ -1224,6 +1224,9 @@ messages go on the standalone GET stream:
 - A message that the server sends after the response to the client request.
 - A message from a `Task.detached`, which has no handler context.
 
+`StatelessHTTPServerTransport` has no stream for these messages. A request of the server fails with
+an error, and a notification is dropped.
+
 ### Graceful Shutdown
 
 We recommend using
