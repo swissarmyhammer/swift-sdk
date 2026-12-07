@@ -413,49 +413,77 @@ public actor Server {
         }
     }
 
-    /// Send a request to the client and return a Task for the response
-    private func send<M: Method>(_ request: Request<M>) throws -> Task<M.Result, Error> {
+    /// The task that gives each outgoing request to the transport, by request id,
+    /// until it ends. Its value is `true` when the transport took the request.
+    private var outgoingRequestSends: [ID: Task<Bool, Never>] = [:]
+
+    /// Sends a request to the client and waits for its response.
+    ///
+    /// A cancel of the calling task ends the wait with `CancellationError`, and
+    /// the server sends `notifications/cancelled` for the request (see
+    /// `cancelOutgoingRequest(_:call:)`).
+    private func sendAndAwait<M: Method>(_ request: Request<M>) async throws -> M.Result {
         guard let connection = connection else {
             throw MCPError.internalError("Server connection not initialized")
         }
+        try Task.checkCancellation()
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let requestData = try encoder.encode(request)
         let call = currentOpenCall
+        let id = request.id
 
-        let requestTask = Task<M.Result, Error> {
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                Task {
-                    // Add pending response before sending
-                    self.addPendingResponse(
-                        id: request.id,
-                        continuation: continuation,
-                        type: M.Result.self
-                    )
-
-                    // Send the request
+                // Both run on this actor before any cancel can find the request.
+                addPendingResponse(id: id, continuation: continuation, type: M.Result.self)
+                outgoingRequestSends[id] = Task {
+                    defer { self.outgoingRequestSends[id] = nil }
                     do {
                         try await Server.$callOfOutgoingMessage.withValue(call) {
                             try await connection.send(requestData)
                         }
+                        return true
                     } catch {
-                        // If send fails, remove pending response and resume with error
-                        if self.removePendingResponse(id: request.id) != nil {
-                            continuation.resume(throwing: error)
+                        if let pending = self.removePendingResponse(id: id) {
+                            pending.resume(throwing: error)
                         }
+                        return false
                     }
                 }
             }
+        } onCancel: {
+            Task { await self.cancelOutgoingRequest(id, call: call) }
         }
-
-        return requestTask
     }
 
-    /// Send a request and await its response
-    private func sendAndAwait<M: Method>(_ request: Request<M>) async throws -> M.Result {
-        let task = try send(request)
-        return try await task.value
+    /// Ends the wait for the response to an outgoing request, and tells the
+    /// client that the request is cancelled.
+    ///
+    /// MCP 2025-11-25, `/basic/utilities/cancellation`: either side can cancel a
+    /// request that it sent, and it SHOULD ignore a response that comes after.
+    /// The notification goes only after the transport took the request, and
+    /// on the stream of the same call.
+    private func cancelOutgoingRequest(_ id: ID, call: ID?) async {
+        guard let pending = removePendingResponse(id: id) else { return }
+        pending.resume(throwing: CancellationError())
+
+        if let sending = outgoingRequestSends[id], !(await sending.value) { return }
+        guard let connection = connection else { return }
+        let notification = CancelledNotification.message(
+            .init(requestId: id, reason: "The server cancelled the request"))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(notification) else { return }
+        do {
+            try await Server.$callOfOutgoingMessage.withValue(call) {
+                try await connection.send(data)
+            }
+        } catch {
+            await logger?.debug(
+                "Could not send the cancel of a request", metadata: ["id": "\(id)", "error": "\(error)"])
+        }
     }
 
     private func addPendingResponse<T: Sendable & Decodable>(

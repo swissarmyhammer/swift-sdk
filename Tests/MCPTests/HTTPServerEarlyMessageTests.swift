@@ -320,6 +320,63 @@ struct HTTPServerEarlyMessageTests {
         await server.stop()
     }
 
+    @Test("A cancel ends the wait for an answer, and the client gets a cancel of the question")
+    func cancelOfAQuestion() async throws {
+        let http = Self.makeTransport()
+        let (server, requests) = try await Self.startAskingServer(http)
+        var sent = requests.makeAsyncIterator()
+        let asking = Task {
+            try await server.requestElicitation(
+                message: "never?", requestedSchema: .init(properties: ["answer": ["type": "string"]]))
+        }
+        // The fixed order: the transport has the question, then the cancel.
+        _ = await sent.next()
+        asking.cancel()
+        await #expect(throws: CancellationError.self) { try await asking.value }
+
+        var events = try MessageReader(await Self.get(http))
+        let question = try #require(await events.next())
+        try #require(Self.question(question) == "never?")
+        let cancel = try #require(await events.next())
+        #expect(cancel.method == "notifications/cancelled")
+        let questionID = try #require(question.message?["id"] as? String)
+        #expect((cancel.message?["params"] as? [String: Any])?["requestId"] as? String == questionID)
+        await server.stop()
+    }
+
+    @Test("A cancel of a call ends the question of its handler, on the stream of the call")
+    func cancelOfACallWithAQuestion() async throws {
+        let http = Self.makeTransport()
+        let (server, requests) = try await Self.startAskingServer(http)
+        let (outcomes, outcome) = AsyncStream<String>.makeStream()
+        await server.withMethodHandler(CallTool.self) { [weak server] _ in
+            do {
+                _ = try await server?.requestElicitation(
+                    message: "never?", requestedSchema: .init(properties: ["answer": ["type": "string"]]))
+                outcome.yield("answered")
+            } catch {
+                outcome.yield("\(type(of: error))")
+                throw error
+            }
+            return .init(content: [])
+        }
+        var call = try await Self.ask("work", http)
+        var sent = requests.makeAsyncIterator()
+        _ = await sent.next()
+        let question = try #require(await call.next())
+        try #require(Self.question(question) == "never?")
+
+        _ = try await Self.post(
+            http, ["method": "notifications/cancelled", "params": ["requestId": "work"]])
+        var outcomeIterator = outcomes.makeAsyncIterator()
+        #expect(await outcomeIterator.next() == "CancellationError")
+        let cancel = try #require(await call.next())
+        #expect(cancel.method == "notifications/cancelled")
+        let questionID = try #require(question.message?["id"] as? String)
+        #expect((cancel.message?["params"] as? [String: Any])?["requestId"] as? String == questionID)
+        await server.stop()
+    }
+
     @Test("A call of a different server with the same ID does not get the question")
     func questionInACallOfADifferentServer() async throws {
         let http = Self.makeTransport()
