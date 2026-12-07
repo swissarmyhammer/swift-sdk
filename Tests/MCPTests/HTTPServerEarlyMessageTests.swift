@@ -8,8 +8,8 @@ import Testing
 /// GET stream yet. Each test has a fixed order: it opens the GET stream only
 /// after the transport has the message.
 ///
-/// A request that belongs to a call goes on the answer stream of that call. All
-/// other messages go on the standalone GET stream.
+/// A request or a notification that belongs to a call goes on the answer stream
+/// of that call. All other messages go on the standalone GET stream.
 @Suite("StatefulHTTPServerTransport messages before the first GET")
 struct HTTPServerEarlyMessageTests {
     // MARK: - Helpers
@@ -148,16 +148,21 @@ struct HTTPServerEarlyMessageTests {
         return (server, transport.serverRequests)
     }
 
+    private static func call(
+        _ question: String, _ http: StatefulHTTPServerTransport
+    ) async throws -> HTTPResponse {
+        try await post(
+            http,
+            [
+                "id": question, "method": "tools/call",
+                "params": ["name": "ask", "arguments": ["question": question]] as [String: Any],
+            ])
+    }
+
     private static func ask(
         _ question: String, _ http: StatefulHTTPServerTransport
     ) async throws -> MessageReader {
-        try MessageReader(
-            try await post(
-                http,
-                [
-                    "id": question, "method": "tools/call",
-                    "params": ["name": "ask", "arguments": ["question": question]] as [String: Any],
-                ]))
+        try MessageReader(try await call(question, http))
     }
 
     /// Answers a question of the server with the text `answer to <question>`.
@@ -266,6 +271,55 @@ struct HTTPServerEarlyMessageTests {
         await server.stop()
     }
 
+    @Test("The notifications of a call come on the answer stream of the call, and only there")
+    func notificationsOfACall() async throws {
+        let http = Self.makeTransport()
+        let (server, _) = try await Self.startAskingServer(http)
+        await server.withMethodHandler(CallTool.self) { [weak server] _ in
+            try await server?.notify(
+                ProgressNotification.message(.init(progressToken: .string("token"), progress: 1)))
+            try await server?.notify(LogMessageNotification.message(.init(level: .info, data: "half")))
+            return .init(content: [.text(text: "done", annotations: nil, _meta: nil)])
+        }
+        // The call has its result after the notifications, so a read of the
+        // stream to its end does not wait for a notification.
+        let call = try await Self.allEvents(try await Self.call("work", http)).filter { $0.message != nil }
+        #expect(call.map(\.method) == ["notifications/progress", "notifications/message", nil])
+        #expect(Self.resultText(call.last) == "done")
+
+        var events = try MessageReader(await Self.get(http))
+        try await http.send(Self.notification("notifications/mark"))
+        #expect(try await events.next()?.method == "notifications/mark")
+        await server.stop()
+    }
+
+    @Test("A notification after the end of its call comes on the GET stream")
+    func notificationAfterTheEndOfTheCall() async throws {
+        let http = Self.makeTransport()
+        let (server, _) = try await Self.startAskingServer(http)
+        let (callEnded, endCall) = AsyncStream<Void>.makeStream()
+        let (notifications, notified) = AsyncStream<Void>.makeStream()
+        await server.withMethodHandler(CallTool.self) { [weak server] _ in
+            // This task has the handler context of the call.
+            Task {
+                for await _ in callEnded { break }
+                try await server?.notify(LogMessageNotification.message(.init(level: .info, data: "late")))
+                notified.yield()
+            }
+            return .init(content: [.text(text: "ended", annotations: nil, _meta: nil)])
+        }
+        let call = try await Self.allEvents(try await Self.call("work", http))
+        #expect(Self.resultText(call.last) == "ended")
+        endCall.yield()
+        for await _ in notifications { break }
+
+        var events = try MessageReader(await Self.get(http))
+        try await http.send(Self.notification("notifications/mark"))
+        #expect(try await events.next()?.method == "notifications/message")
+        #expect(try await events.next()?.method == "notifications/mark")
+        await server.stop()
+    }
+
     @Test("A call of a different server with the same ID does not get the question")
     func questionInACallOfADifferentServer() async throws {
         let http = Self.makeTransport()
@@ -310,7 +364,7 @@ struct HTTPServerEarlyMessageTests {
 
         let question = try JSONSerialization.data(
             withJSONObject: ["jsonrpc": "2.0", "id": "question", "method": "elicitation/create"])
-        try await Server.$callOfOutgoingRequest.withValue("call") { try await http.send(question) }
+        try await Server.$callOfOutgoingMessage.withValue("call") { try await http.send(question) }
 
         var events = try MessageReader(await Self.get(http))
         try await http.send(Self.notification("notifications/mark"))

@@ -1214,17 +1214,15 @@ Task.detached { await doWork(with: ctx?.httpContext) }
 Custom HTTP transports can opt in by conforming to `HTTPContextProviding` and returning the
 `HTTPRequest` for a given JSON-RPC id while it is in flight.
 
-### Server Requests in Handlers
+### Server Messages in Handlers
 
-With `StatefulHTTPServerTransport`, a request that a handler makes (for example
-`requestElicitation` or `requestSampling`) goes on the SSE answer stream of the client request
-that the handler runs for. The client needs no GET stream to get it. These requests go on the
-standalone GET stream:
+With `StatefulHTTPServerTransport`, a message that a handler sends (for example
+`requestElicitation`, `requestSampling`, or `notify` with progress) goes on the SSE answer stream
+of the client request that the handler runs for. The client needs no GET stream to get it. These
+messages go on the standalone GET stream:
 
-- A request that the server makes after the handler returned.
-- A request from a `Task.detached`, which has no handler context.
-
-All notifications also go on the standalone GET stream.
+- A message that the server sends after the response to the client request.
+- A message from a `Task.detached`, which has no handler context.
 
 ### Graceful Shutdown
 

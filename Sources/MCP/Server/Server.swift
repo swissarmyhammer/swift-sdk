@@ -339,12 +339,13 @@ public actor Server {
     /// ```
     @TaskLocal public static var currentHandlerContext: HandlerContext? = nil
 
-    /// The id of the client request that the outgoing server request belongs to.
+    /// The id of the client request that the outgoing message belongs to.
     ///
-    /// The server sets it only while it gives a request of its own to the
-    /// transport. It is `nil` for a request with no open call. A transport with
-    /// one stream for each call reads it in `send(_:)` to select the stream.
-    @TaskLocal package static var callOfOutgoingRequest: ID? = nil
+    /// The server sets it only while it gives a request or a notification of
+    /// its own to the transport. It is `nil` for a message with no open call. A
+    /// transport with one stream for each call reads it in `send(_:)` to select
+    /// the stream.
+    @TaskLocal package static var callOfOutgoingMessage: ID? = nil
 
     /// The id of the call whose handler runs the current task, or `nil` when the
     /// task is not in a handler of this server, or when that handler returned.
@@ -407,7 +408,9 @@ public actor Server {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
 
         let notificationData = try encoder.encode(notification)
-        try await connection.send(notificationData)
+        try await Server.$callOfOutgoingMessage.withValue(currentOpenCall) {
+            try await connection.send(notificationData)
+        }
     }
 
     /// Send a request to the client and return a Task for the response
@@ -433,7 +436,7 @@ public actor Server {
 
                     // Send the request
                     do {
-                        try await Server.$callOfOutgoingRequest.withValue(call) {
+                        try await Server.$callOfOutgoingMessage.withValue(call) {
                             try await connection.send(requestData)
                         }
                     } catch {

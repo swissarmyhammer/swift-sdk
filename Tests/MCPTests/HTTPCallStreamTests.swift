@@ -85,49 +85,80 @@
     }
 
     /// The client and the server of this package together, with no event stream.
-    @Suite("A question in a call, with no GET stream")
+    @Suite("Messages of the server in a call, with no GET stream")
     struct HTTPCallStreamTests {
-        @Test("The client answers a question from the answer stream of its call", arguments: [true, false])
-        func clientAnswersAQuestionOfItsCall(streaming: Bool) async throws {
+        /// Connects `client` to a server with one tool, `work`, and calls `work`.
+        ///
+        /// - Returns: The content of the result of the tool.
+        private static func callWork(
+            _ client: Client, streaming: Bool,
+            work: @escaping @Sendable (Server) async throws -> String
+        ) async throws -> [Tool.Content] {
             let host = "\(UUID().uuidString.lowercased()).test"
             let http = StatefulHTTPServerTransport()
             let (refusals, refused) = AsyncStream<Void>.makeStream()
             await ServerURLProtocol.Servers.shared.add(http, host: host, refused: refused)
 
-            let server = Server(name: "asking", version: "1.0", capabilities: .init(tools: .init()))
+            let server = Server(name: "working", version: "1.0", capabilities: .init(tools: .init()))
             await server.withMethodHandler(CallTool.self) { [weak server] _ in
                 guard let server else { throw MCPError.connectionClosed }
-                let answer = try await server.requestElicitation(
-                    message: "name?", requestedSchema: .init(properties: ["answer": ["type": "string"]]))
-                return .init(content: [
-                    .text(text: answer.content?["answer"]?.stringValue ?? "", annotations: nil, _meta: nil)
-                ])
+                return .init(content: [.text(text: try await work(server), annotations: nil, _meta: nil)])
             }
             try await server.start(transport: http)
 
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [ServerURLProtocol.self]
-            let client = Client(
-                name: "client", version: "1.0", capabilities: .init(elicitation: .init(form: .init())))
-            await client.withElicitationHandler { _ in
-                .init(action: .accept, content: ["answer": "Ada"])
-            }
             _ = try await client.connect(
                 transport: HTTPClientTransport(
                     endpoint: URL(string: "http://\(host)/mcp")!, configuration: configuration,
                     streaming: streaming))
             if streaming {
                 // The client knows that there is no event stream.
-                var iterator = refusals.makeAsyncIterator()
-                _ = await iterator.next()
+                for await _ in refusals { break }
             }
 
-            let result = try await client.callTool(name: "ask")
-            #expect(result.content == [.text(text: "Ada", annotations: nil, _meta: nil)])
-
+            let result = try await client.callTool(name: "work")
             await client.disconnect()
             await server.stop()
             await ServerURLProtocol.Servers.shared.remove(host: host)
+            return result.content
+        }
+
+        @Test("The client answers a question from the answer stream of its call", arguments: [true, false])
+        func clientAnswersAQuestionOfItsCall(streaming: Bool) async throws {
+            let client = Client(
+                name: "client", version: "1.0", capabilities: .init(elicitation: .init(form: .init())))
+            await client.withElicitationHandler { _ in
+                .init(action: .accept, content: ["answer": "Ada"])
+            }
+            let content = try await Self.callWork(client, streaming: streaming) { server in
+                let answer = try await server.requestElicitation(
+                    message: "name?", requestedSchema: .init(properties: ["answer": ["type": "string"]]))
+                return answer.content?["answer"]?.stringValue ?? ""
+            }
+            #expect(content == [.text(text: "Ada", annotations: nil, _meta: nil)])
+        }
+
+        @Test("The client gets the progress of its call, before the result", arguments: [true, false])
+        func clientGetsTheProgressOfItsCall(streaming: Bool) async throws {
+            actor Received {
+                var progress: [Double] = []
+                func add(_ value: Double) { progress.append(value) }
+            }
+            let received = Received()
+            let client = Client(name: "client", version: "1.0")
+            await client.onNotification(ProgressNotification.self) { await received.add($0.params.progress) }
+            let content = try await Self.callWork(client, streaming: streaming) { server in
+                for step in 1...3 {
+                    try await server.notify(
+                        ProgressNotification.message(
+                            .init(progressToken: .string("token"), progress: Double(step), total: 3)))
+                }
+                return "done"
+            }
+            #expect(content == [.text(text: "done", annotations: nil, _meta: nil)])
+            // The client processes its messages in order, so it has all of them.
+            #expect(await received.progress == [1, 2, 3])
         }
     }
 #endif
