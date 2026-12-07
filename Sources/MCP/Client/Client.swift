@@ -2,6 +2,7 @@ import Logging
 
 import struct Foundation.Data
 import struct Foundation.Date
+import struct Foundation.UUID
 import class Foundation.JSONDecoder
 import class Foundation.JSONEncoder
 
@@ -183,9 +184,19 @@ public actor Client {
     private var pendingRequests: [ID: AnyPendingRequest] = [:]
     /// The tasks that answer the requests of the server, by the ID of each request.
     ///
-    /// Each task removes itself at its end. A `notifications/cancelled` for an ID
-    /// cancels the task of that ID, and a disconnect cancels each task.
-    private var incomingRequestTasks: [ID: Task<Void, Never>] = [:]
+    /// Each task removes its own entry at its end, and no other entry. A
+    /// `notifications/cancelled` for an ID cancels the task of that ID, and a
+    /// disconnect cancels each task.
+    private var incomingRequestTasks: [ID: IncomingRequestTask] = [:]
+
+    /// A task that answers a request of the server, and the token that names it.
+    private struct IncomingRequestTask {
+        /// The token that names the task. Two tasks always have different tokens,
+        /// also when their requests have the same ID.
+        let token: UUID
+        /// The task.
+        let task: Task<Void, Never>
+    }
     // Add reusable JSON encoder/decoder
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -235,7 +246,7 @@ public actor Client {
                         } else if let response = try? decoder.decode(AnyResponse.self, from: data) {
                             await handleResponse(response)
                         } else if let request = try? decoder.decode(AnyRequest.self, from: data) {
-                            handleIncomingRequest(request)
+                            await handleIncomingRequest(request)
                         } else if let message = try? decoder.decode(AnyMessage.self, from: data) {
                             await handleMessage(message)
                         } else {
@@ -329,10 +340,10 @@ public actor Client {
         // Await the task completion *after* transport disconnect
         _ = await taskToCancel?.value
         await logger?.debug("Client message loop task finished.")
-
-        // The loop has ended, so it starts no more handler tasks.
-        await endIncomingRequestTasks()
-        await logger?.debug("Handlers of server requests finished.")
+        // The loop cancels each handler task and waits for its end before
+        // the loop ends, so no handler task is live now. This function does not
+        // read `incomingRequestTasks` here: after the awaits above, the table can
+        // hold the tasks of a new connection.
 
         await logger?.debug("Client disconnect complete.")
     }
@@ -361,6 +372,13 @@ public actor Client {
     /// A `notifications/cancelled` for the ID of a request cancels the task of
     /// its handler, and the client sends no response for that request. A
     /// disconnect cancels each handler task and waits for its end.
+    ///
+    /// - Important: A handler that does not stop on a cancel blocks
+    ///   `disconnect()`, and the end of the message loop, until the handler
+    ///   returns. Use `withTaskCancellationHandler` to stop a wait (for example,
+    ///   the wait for a user) on a cancel. A handler must not call
+    ///   `await client.disconnect()` itself, because the disconnect waits for
+    ///   the end of that handler. Call it from a separate task.
     ///
     /// - Parameters:
     ///   - type: The method that the handler answers.
@@ -840,7 +858,9 @@ public actor Client {
     /// 5. Client returns the result to the server
     ///
     /// The handler runs in its own task, at the same time as the handlers of
-    /// other requests, and the handlers can end in any order. See
+    /// other requests, and the handlers can end in any order. A handler that does
+    /// not stop on a cancel blocks `disconnect()` until it returns, and a handler
+    /// must not call `await client.disconnect()` itself. See
     /// ``withMethodHandler(_:handler:)``.
     ///
     /// - Parameter handler: A closure that processes sampling requests and returns completions
@@ -864,7 +884,9 @@ public actor Client {
     /// collecting the response, and returning the chosen action to the server.
     ///
     /// The handler runs in its own task, at the same time as the handlers of
-    /// other requests, and the handlers can end in any order. See
+    /// other requests, and the handlers can end in any order. A handler that does
+    /// not stop on a cancel blocks `disconnect()` until it returns, and a handler
+    /// must not call `await client.disconnect()` itself. See
     /// ``withMethodHandler(_:handler:)``.
     ///
     /// - Parameter handler: A closure that processes elicitation requests and returns user actions
@@ -888,7 +910,9 @@ public actor Client {
     /// servers send requests TO clients to discover available roots.
     ///
     /// The handler runs in its own task, at the same time as the handlers of
-    /// other requests, and the handlers can end in any order. See
+    /// other requests, and the handlers can end in any order. A handler that does
+    /// not stop on a cancel blocks `disconnect()` until it returns, and a handler
+    /// must not call `await client.disconnect()` itself. See
     /// ``withMethodHandler(_:handler:)``.
     ///
     /// - Parameter handler: A closure that returns the list of available roots
@@ -1055,12 +1079,49 @@ public actor Client {
     /// `incomingRequestTasks` until its end, so that a cancel or a disconnect
     /// can find it.
     ///
+    /// When a live task already answers a request with the same ID, this function
+    /// starts no task and sends an error response for that ID.
+    ///
     /// - Parameter request: The request of the server.
-    private func handleIncomingRequest(_ request: Request<AnyMethod>) {
-        incomingRequestTasks[request.id] = Task {
-            await answer(request)
-            incomingRequestTasks[request.id] = nil
+    private func handleIncomingRequest(_ request: Request<AnyMethod>) async {
+        guard incomingRequestTasks[request.id] == nil else {
+            await rejectDuplicate(request)
+            return
         }
+        let token = UUID()
+        let task = Task {
+            await answer(request)
+            removeIncomingRequestTask(id: request.id, token: token)
+        }
+        incomingRequestTasks[request.id] = IncomingRequestTask(token: token, task: task)
+    }
+
+    /// Sends an error response for a request whose ID a live request already has.
+    ///
+    /// - Parameter request: The request of the server with the duplicate ID.
+    private func rejectDuplicate(_ request: Request<AnyMethod>) async {
+        await logger?.warning(
+            "Request of the server has the ID of a live request",
+            metadata: ["method": "\(request.method)", "id": "\(request.id)"])
+        let error = MCPError.invalidRequest(
+            "A request with ID \(request.id) is already in progress")
+        do {
+            try await send(AnyMethod.response(id: request.id, error: error))
+        } catch {
+            await logger?.error(
+                "Failed to send error response",
+                metadata: ["error": "\(error)"])
+        }
+    }
+
+    /// Removes the entry of a task that ended, when the entry still holds that task.
+    ///
+    /// - Parameters:
+    ///   - id: The ID of the request that the task answered.
+    ///   - token: The token of the task.
+    private func removeIncomingRequestTask(id: ID, token: UUID) {
+        guard incomingRequestTasks[id]?.token == token else { return }
+        incomingRequestTasks[id] = nil
     }
 
     /// Runs the handler of a request of the server and sends its response.
@@ -1114,12 +1175,23 @@ public actor Client {
     ///
     /// - Parameter id: The ID of the request of the server.
     private func cancelIncomingRequest(id: ID) {
-        incomingRequestTasks[id]?.cancel()
+        incomingRequestTasks[id]?.task.cancel()
+    }
+
+    /// Waits for the end of each live task that answers a request of the server.
+    ///
+    /// This function does not cancel a task. A test uses it to know that each
+    /// message that a handler task can send is sent.
+    func waitForIncomingRequestTasks() async {
+        let tasks = incomingRequestTasks.values.map(\.task)
+        for task in tasks {
+            await task.value
+        }
     }
 
     /// Cancels each task that answers a request of the server, and waits for its end.
     private func endIncomingRequestTasks() async {
-        let tasks = incomingRequestTasks.values
+        let tasks = incomingRequestTasks.values.map(\.task)
         incomingRequestTasks = [:]
         for task in tasks {
             task.cancel()
