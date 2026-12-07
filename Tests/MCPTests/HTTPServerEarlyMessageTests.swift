@@ -4,9 +4,12 @@ import Testing
 
 @testable import MCP
 
-/// Messages that the server sends before the client opens the standalone GET
-/// stream. Each test has a fixed order: it opens the GET stream only after the
-/// transport has the message.
+/// The stream of each message of the server, when the client has no standalone
+/// GET stream yet. Each test has a fixed order: it opens the GET stream only
+/// after the transport has the message.
+///
+/// A request that belongs to a call goes on the answer stream of that call. All
+/// other messages go on the standalone GET stream.
 @Suite("StatefulHTTPServerTransport messages before the first GET")
 struct HTTPServerEarlyMessageTests {
     // MARK: - Helpers
@@ -181,29 +184,31 @@ struct HTTPServerEarlyMessageTests {
 
     // MARK: - Tests
 
-    @Test("A question of the first call arrives when it comes before the GET")
-    func questionBeforeTheFirstGET() async throws {
+    @Test("A question of a call comes on the answer stream of the call, and only there")
+    func questionOfACall() async throws {
         let http = Self.makeTransport()
         let (server, requests) = try await Self.startAskingServer(http)
         var call = try await Self.ask("name?", http)
         var sent = requests.makeAsyncIterator()
         _ = await sent.next()
 
+        // The mark is the first message of the GET stream, so the question is
+        // not there. This check is first: it fails, and does not wait, when the
+        // question is on the wrong stream.
         var events = try MessageReader(await Self.get(http))
-        // The mark comes after the question. Without the question, the test
-        // reads the mark and fails, and does not wait.
         try await http.send(Self.notification("notifications/mark"))
-        let first = try #require(await events.next())
-        try #require(Self.question(first) == "name?")
-        try await Self.answer(first, http)
+        try #require(await events.next()?.method == "notifications/mark")
 
+        let question = try #require(await call.next())
+        try #require(Self.question(question) == "name?")
+        try await Self.answer(question, http)
         #expect(Self.resultText(try await call.next()) == "answer to name?")
-        #expect(try await events.next()?.method == "notifications/mark")
+        #expect(try await call.next()?.message == nil)
         await server.stop()
     }
 
-    @Test("The questions of two calls at the same time arrive in order")
-    func questionsOfTwoCallsBeforeTheFirstGET() async throws {
+    @Test("Two calls at the same time each get their own question")
+    func questionsOfTwoCalls() async throws {
         let http = Self.makeTransport()
         let (server, requests) = try await Self.startAskingServer(http)
         var sent = requests.makeAsyncIterator()
@@ -214,9 +219,11 @@ struct HTTPServerEarlyMessageTests {
 
         var events = try MessageReader(await Self.get(http))
         try await http.send(Self.notification("notifications/mark"))
-        let first = try #require(await events.next())
+        try #require(await events.next()?.method == "notifications/mark")
+
+        let first = try #require(await firstCall.next())
         try #require(Self.question(first) == "one?")
-        let second = try #require(await events.next())
+        let second = try #require(await secondCall.next())
         try #require(Self.question(second) == "two?")
         // The answers come in the other order, and each call gets its own.
         try await Self.answer(second, http)
@@ -224,6 +231,93 @@ struct HTTPServerEarlyMessageTests {
         try await Self.answer(first, http)
         #expect(Self.resultText(try await firstCall.next()) == "answer to one?")
         await server.stop()
+    }
+
+    @Test("A question after the end of its call comes on the GET stream")
+    func questionAfterTheEndOfTheCall() async throws {
+        let http = Self.makeTransport()
+        let (server, requests) = try await Self.startAskingServer(http)
+        let (callEnded, endCall) = AsyncStream<Void>.makeStream()
+        let (answers, answered) = AsyncStream<String?>.makeStream()
+        await server.withMethodHandler(CallTool.self) { [weak server] _ in
+            // This task has the handler context of the call.
+            Task {
+                for await _ in callEnded { break }
+                #expect(Server.currentHandlerContext?.id == "late?")
+                let answer = try? await server?.requestElicitation(
+                    message: "late?", requestedSchema: .init(properties: ["answer": ["type": "string"]]))
+                answered.yield(answer?.content?["answer"]?.stringValue)
+            }
+            return .init(content: [.text(text: "ended", annotations: nil, _meta: nil)])
+        }
+        var call = try await Self.ask("late?", http)
+        #expect(Self.resultText(try await call.next()) == "ended")
+        endCall.yield()
+        var sent = requests.makeAsyncIterator()
+        _ = await sent.next()
+
+        var events = try MessageReader(await Self.get(http))
+        try await http.send(Self.notification("notifications/mark"))
+        let question = try #require(await events.next())
+        try #require(Self.question(question) == "late?")
+        try await Self.answer(question, http)
+        var answer = answers.makeAsyncIterator()
+        #expect(await answer.next() == "answer to late?")
+        await server.stop()
+    }
+
+    @Test("A call of a different server with the same ID does not get the question")
+    func questionInACallOfADifferentServer() async throws {
+        let http = Self.makeTransport()
+        let (server, requests) = try await Self.startAskingServer(http)
+        var sent = requests.makeAsyncIterator()
+        var call = try await Self.ask("same", http)
+        _ = await sent.next()
+
+        // A handler of `other` has a call with the same ID, and asks through
+        // `server`.
+        let other = Server(name: "other", version: "1.0")
+        let context = Server.HandlerContext(id: "same", httpContext: nil, server: other)
+        let asked = Server.$currentHandlerContext.withValue(context) {
+            Task {
+                try await server.requestElicitation(
+                    message: "other?", requestedSchema: .init(properties: ["answer": ["type": "string"]]))
+            }
+        }
+        _ = await sent.next()
+
+        var events = try MessageReader(await Self.get(http))
+        try await http.send(Self.notification("notifications/mark"))
+        let question = try #require(await events.next())
+        try #require(Self.question(question) == "other?")
+        try await Self.answer(question, http)
+        #expect(try await asked.value.content?["answer"]?.stringValue == "answer to other?")
+
+        let own = try #require(await call.next())
+        try #require(Self.question(own) == "same")
+        try await Self.answer(own, http)
+        #expect(Self.resultText(try await call.next()) == "answer to same")
+        await server.stop()
+    }
+
+    @Test("A question of a call with a closed stream comes when the client resumes the stream")
+    func questionAfterTheStreamOfTheCallClosed() async throws {
+        let http = Self.makeTransport()
+        try await http.connect()
+        let call = try await Self.post(http, ["id": "call", "method": "tools/call"])
+        await http.closeSSEStream(forRequestID: "call")
+        let priming = try #require(await Self.allEvents(call).first)
+
+        let question = try JSONSerialization.data(
+            withJSONObject: ["jsonrpc": "2.0", "id": "question", "method": "elicitation/create"])
+        try await Server.$callOfOutgoingRequest.withValue("call") { try await http.send(question) }
+
+        var events = try MessageReader(await Self.get(http))
+        try await http.send(Self.notification("notifications/mark"))
+        try #require(await events.next()?.method == "notifications/mark")
+        var resumed = try MessageReader(await Self.get(http, lastEventID: priming.id))
+        #expect(try await resumed.next()?.method == "elicitation/create")
+        await http.disconnect()
     }
 
     @Test("A message before the GET comes one time, also after a reconnect")

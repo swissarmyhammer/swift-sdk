@@ -5,8 +5,9 @@ import Logging
 ///
 /// This transport implements the MCP Streamable HTTP specification with full session management:
 /// - Assigns a session ID during initialization (via `Mcp-Session-Id` header)
-/// - POST requests receive SSE-streamed responses
-/// - GET requests establish a standalone SSE stream for server-initiated messages
+/// - POST requests receive SSE-streamed responses. The stream also has the requests that the
+///   server makes in the handler of that request (for example an elicitation)
+/// - GET requests establish a standalone SSE stream for the other server-initiated messages
 /// - DELETE requests terminate the session
 /// - Built-in event store for resumability (reconnection with `Last-Event-ID`)
 ///
@@ -53,6 +54,11 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
 
     /// Maps request ID → SSE stream continuation for active POST request streams.
     private var requestSSEContinuations: [String: AsyncThrowingStream<Data, Swift.Error>.Continuation] = [:]
+
+    /// The IDs of the client requests that have no response yet. The stream of
+    /// such a request can be closed (see `closeSSEStream(forRequestID:)`), and
+    /// the client can resume it.
+    private var openRequestIDs: Set<String> = []
 
     /// Maps request ID → originating HTTP request, surfaced to handlers via
     /// ``Server/currentHTTPContext``. Cleared when the response is routed,
@@ -135,9 +141,12 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
     /// Routes outgoing server messages to the appropriate client connection.
     ///
     /// - Responses are routed to the SSE stream matching the response's JSON-RPC ID.
-    /// - Notifications and server-initiated requests are routed to the standalone GET stream.
-    ///   The transport keeps a message that comes before that stream, and gives it to the
-    ///   first one.
+    /// - A request that the server makes in the handler of a client request is routed to the
+    ///   SSE stream of that client request, and only there. The client thus needs no GET stream
+    ///   to get it.
+    /// - Notifications, and requests with no open client request, are routed to the standalone
+    ///   GET stream. The transport keeps a message that comes before that stream, and gives it
+    ///   to the first one.
     public func send(_ data: Data) async throws {
         guard !terminated else {
             throw MCPError.connectionClosed
@@ -151,7 +160,13 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
         switch kind {
         case .response(let id):
             routeResponse(data, requestID: id)
-        case .notification, .request:
+        case .request:
+            if let call = Server.callOfOutgoingRequest?.description, openRequestIDs.contains(call) {
+                routeToRequestStream(data, requestID: call)
+            } else {
+                routeServerInitiatedMessage(data)
+            }
+        case .notification:
             routeServerInitiatedMessage(data)
         }
     }
@@ -287,6 +302,7 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
         // Create SSE stream for this request
         let (sseStream, sseContinuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
         requestSSEContinuations[requestID] = sseContinuation
+        openRequestIDs.insert(requestID)
         httpRequestContexts[requestID] = request
 
         // Extract protocol version for priming event decision
@@ -417,6 +433,7 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
     /// Used for final responses to client requests.
     private func routeResponse(_ data: Data, requestID: String) {
         routeToRequestStream(data, requestID: requestID)
+        openRequestIDs.remove(requestID)
 
         // Response means the request is complete — close the stream
         if let continuation = requestSSEContinuations[requestID] {
@@ -577,6 +594,7 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
             continuation.finish()
         }
         requestSSEContinuations.removeAll()
+        openRequestIDs.removeAll()
         httpRequestContexts.removeAll()
 
         // Close standalone GET stream

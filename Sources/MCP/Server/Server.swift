@@ -314,9 +314,14 @@ public actor Server {
         /// path.
         public let httpContext: HTTPRequest?
 
-        package init(id: ID, httpContext: HTTPRequest?) {
+        /// The server that runs the handler. A handler can use a different
+        /// server, and the request ids of two servers can be the same.
+        fileprivate let server: ObjectIdentifier
+
+        package init(id: ID, httpContext: HTTPRequest?, server: Server) {
             self.id = id
             self.httpContext = httpContext
+            self.server = ObjectIdentifier(server)
         }
     }
 
@@ -333,6 +338,23 @@ public actor Server {
     /// Task.detached { await doWork(with: ctx?.httpContext) }
     /// ```
     @TaskLocal public static var currentHandlerContext: HandlerContext? = nil
+
+    /// The id of the client request that the outgoing server request belongs to.
+    ///
+    /// The server sets it only while it gives a request of its own to the
+    /// transport. It is `nil` for a request with no open call. A transport with
+    /// one stream for each call reads it in `send(_:)` to select the stream.
+    @TaskLocal package static var callOfOutgoingRequest: ID? = nil
+
+    /// The id of the call whose handler runs the current task, or `nil` when the
+    /// task is not in a handler of this server, or when that handler returned.
+    private var currentOpenCall: ID? {
+        guard let context = Server.currentHandlerContext,
+            context.server == ObjectIdentifier(self),
+            pendingRequestTasks[context.id] != nil
+        else { return nil }
+        return context.id
+    }
 
     // MARK: - Registration
 
@@ -397,6 +419,7 @@ public actor Server {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let requestData = try encoder.encode(request)
+        let call = currentOpenCall
 
         let requestTask = Task<M.Result, Error> {
             try await withCheckedThrowingContinuation { continuation in
@@ -410,7 +433,9 @@ public actor Server {
 
                     // Send the request
                     do {
-                        try await connection.send(requestData)
+                        try await Server.$callOfOutgoingRequest.withValue(call) {
+                            try await connection.send(requestData)
+                        }
                     } catch {
                         // If send fails, remove pending response and resume with error
                         if self.removePendingResponse(id: request.id) != nil {
@@ -783,7 +808,8 @@ public actor Server {
         // that don't carry HTTP context (stdio, in-memory) don't conform.
         let httpContext = await (connection as? any HTTPContextProviding)?
             .httpRequestContext(for: request.id)
-        let handlerContext = HandlerContext(id: request.id, httpContext: httpContext)
+        let handlerContext = HandlerContext(
+            id: request.id, httpContext: httpContext, server: self)
 
         // Create a task to handle the request with cancellation support.
         // Set currentHandlerContext as a task local so handlers see it.
