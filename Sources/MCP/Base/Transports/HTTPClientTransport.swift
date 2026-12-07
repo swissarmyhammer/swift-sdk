@@ -80,6 +80,20 @@ public actor HTTPClientTransport: Transport {
     private let authorizer: (any HTTPClientAuthorizer)?
 
     private var isConnected = false
+
+    /// `true` after `disconnect()`. The transport cannot connect again.
+    private var closed = false
+
+    /// The number of operations that use `session` now (see `withSession(_:)`).
+    ///
+    /// Foundation stops the process when a task is made in an invalidated
+    /// session. A task is made after a suspension, so `disconnect()` does not
+    /// invalidate `session` while an operation uses it. The last operation
+    /// invalidates it.
+    private var sessionUsers = 0
+
+    /// Cancels each operation that uses `session` now, by its key.
+    private var sessionOperationCancels: [UUID: @Sendable () -> Void] = [:]
     private let messageStream: AsyncThrowingStream<Data, Swift.Error>
     private let messageContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation
 
@@ -207,7 +221,11 @@ public actor HTTPClientTransport: Transport {
     }
 
     /// Establishes connection with the transport
+    ///
+    /// - Throws: ``MCPError/connectionClosed`` after ``disconnect()``. A
+    ///   transport cannot connect again: make a new one.
     public func connect() async throws {
+        guard !closed else { throw MCPError.connectionClosed }
         guard !isConnected else { return }
         isConnected = true
 
@@ -224,11 +242,18 @@ public actor HTTPClientTransport: Transport {
     public func disconnect() async {
         guard isConnected else { return }
         isConnected = false
+        closed = true
 
         streamingTask?.cancel()
         streamingTask = nil
 
-        session.invalidateAndCancel()
+        for cancel in sessionOperationCancels.values { cancel() }
+        if sessionUsers == 0 {
+            session.invalidateAndCancel()
+        } else {
+            // The last operation invalidates the session (see `withSession(_:)`).
+            session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+        }
         messageContinuation.finish()
 
         initialSessionIDSignalTask?.cancel()
@@ -243,8 +268,55 @@ public actor HTTPClientTransport: Transport {
         self.protocolVersion = version
     }
 
+    /// A value that one task makes and one other task reads.
+    private struct Handoff<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    /// Runs an operation that can make a task in `session`.
+    ///
+    /// While the operation runs, ``disconnect()`` does not invalidate `session`:
+    /// it cancels the operation, and the last operation invalidates `session`.
+    ///
+    /// - Throws: ``MCPError/connectionClosed`` when the transport is closed
+    ///   before or during the operation.
+    private func withSession<T>(
+        _ operation: @escaping @Sendable (URLSession) async throws -> T
+    ) async throws -> T {
+        guard isConnected else { throw MCPError.connectionClosed }
+        sessionUsers += 1
+        let key = UUID()
+        let session = self.session
+        let task = Task { Handoff(value: try await operation(session)) }
+        sessionOperationCancels[key] = { task.cancel() }
+        defer {
+            sessionOperationCancels[key] = nil
+            sessionUsers -= 1
+            if closed && sessionUsers == 0 {
+                session.invalidateAndCancel()
+            }
+        }
+
+        let result: Handoff<T>
+        do {
+            result = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        } catch {
+            guard isConnected else { throw MCPError.connectionClosed }
+            throw error
+        }
+        // The transport closed while the operation ran. A task that the
+        // operation made ends when the last operation invalidates `session`.
+        guard isConnected else { throw MCPError.connectionClosed }
+        return result.value
+    }
+
     /// Sends data through an HTTP POST request
     public func send(_ data: Data) async throws {
+        guard !closed else { throw MCPError.connectionClosed }
         guard isConnected else {
             throw MCPError.internalError("Transport not connected")
         }
@@ -260,7 +332,10 @@ public actor HTTPClientTransport: Transport {
         }
 
         if let authorizer {
-            try? await authorizer.prepareAuthorization(for: endpoint, session: session)
+            let endpoint = endpoint
+            try? await withSession { session in
+                try await authorizer.prepareAuthorization(for: endpoint, session: session)
+            }
         }
 
         var attempts = 0
@@ -292,10 +367,16 @@ public actor HTTPClientTransport: Transport {
 
             do {
                 #if os(Linux)
-                    let (responseData, response) = try await session.data(for: request)
+                    let request = request
+                    let (responseData, response) = try await withSession { session in
+                        try await session.data(for: request)
+                    }
                     try await processResponse(response: response, data: responseData)
                 #else
-                    let (responseStream, response) = try await session.bytes(for: request)
+                    let request = request
+                    let (responseStream, response) = try await withSession { session in
+                        try await session.bytes(for: request)
+                    }
                     try await processResponse(response: response, stream: responseStream)
                 #endif
                 return
@@ -306,13 +387,18 @@ public actor HTTPClientTransport: Transport {
 
                 let handled: Bool
                 do {
-                    handled = try await authorizer.handleChallenge(
-                        statusCode: authError.statusCode,
-                        headers: authError.headers,
-                        endpoint: endpoint,
-                        operationKey: operationKey,
-                        session: session
-                    )
+                    let endpoint = endpoint
+                    handled = try await withSession { session in
+                        try await authorizer.handleChallenge(
+                            statusCode: authError.statusCode,
+                            headers: authError.headers,
+                            endpoint: endpoint,
+                            operationKey: operationKey,
+                            session: session
+                        )
+                    }
+                } catch MCPError.connectionClosed {
+                    throw MCPError.connectionClosed
                 } catch {
                     throw MCPError.internalError(
                         "Authorization flow failed: \(error.localizedDescription)")
@@ -610,7 +696,10 @@ public actor HTTPClientTransport: Transport {
             }
 
             if let authorizer {
-                try? await authorizer.prepareAuthorization(for: endpoint, session: session)
+                let endpoint = endpoint
+            try? await withSession { session in
+                try await authorizer.prepareAuthorization(for: endpoint, session: session)
+            }
             }
 
             logger.debug("🔌 Preparing SSE connection request")
@@ -643,7 +732,10 @@ public actor HTTPClientTransport: Transport {
 
             logger.debug("Starting SSE connection")
 
-            let (stream, response) = try await session.bytes(for: request)
+            let getRequest = request
+            let (stream, response) = try await withSession { session in
+                try await session.bytes(for: getRequest)
+            }
             self.activeGETSessionTask = stream.task
 
             guard let httpResponse = response as? HTTPURLResponse else {

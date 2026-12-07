@@ -20,6 +20,10 @@ public actor InMemoryTransport: Transport {
     public nonisolated let logger: Logger
 
     private var isConnected = false
+
+    /// `true` after a disconnect of this transport or of its peer. The
+    /// transport cannot connect again.
+    private var closed = false
     private var pairedTransport: InMemoryTransport?
 
     // Message queues
@@ -92,8 +96,11 @@ public actor InMemoryTransport: Transport {
     /// For in-memory transports, this validates that the transport is properly
     /// paired and sets up the message stream.
     ///
-    /// - Throws: MCPError.internalError if the transport is not paired
+    /// - Throws: MCPError.internalError if the transport is not paired, and
+    ///   ``MCPError/connectionClosed`` after a disconnect of this transport or
+    ///   of its peer. A transport cannot connect again: make a new pair.
     public func connect() async throws {
+        guard !closed else { throw MCPError.connectionClosed }
         guard !isConnected else {
             logger.debug("Transport already connected")
             return
@@ -115,6 +122,7 @@ public actor InMemoryTransport: Transport {
         guard isConnected else { return }
 
         isConnected = false
+        closed = true
         messageContinuation?.finish()
         messageContinuation = nil
 
@@ -128,6 +136,7 @@ public actor InMemoryTransport: Transport {
 
     /// Handles disconnection from the paired transport
     private func handlePeerDisconnection() {
+        closed = true
         if isConnected {
             messageContinuation?.finish(throwing: MCPError.connectionClosed)
             messageContinuation = nil

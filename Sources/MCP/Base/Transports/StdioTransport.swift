@@ -54,6 +54,9 @@ import struct Foundation.Data
         public nonisolated let logger: Logger
 
         private var isConnected = false
+
+        /// `true` after `disconnect()`. The transport cannot connect again.
+        private var closed = false
         private let messageStream: AsyncThrowingStream<Data, Swift.Error>
         private let messageContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation
 
@@ -87,8 +90,11 @@ import struct Foundation.Data
         /// This method configures the file descriptors for non-blocking I/O
         /// and starts the background message reading loop.
         ///
-        /// - Throws: Error if the file descriptors cannot be configured
+        /// - Throws: Error if the file descriptors cannot be configured, and
+        ///   ``MCPError/connectionClosed`` after ``disconnect()``. A transport
+        ///   cannot connect again: make a new one.
         public func connect() async throws {
+            guard !closed else { throw MCPError.connectionClosed }
             guard !isConnected else { return }
 
             // Set non-blocking mode
@@ -182,6 +188,7 @@ import struct Foundation.Data
         public func disconnect() async {
             guard isConnected else { return }
             isConnected = false
+            closed = true
             messageContinuation.finish()
             logger.debug("Transport disconnected")
         }
