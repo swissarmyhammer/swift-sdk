@@ -136,6 +136,8 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
     ///
     /// - Responses are routed to the SSE stream matching the response's JSON-RPC ID.
     /// - Notifications and server-initiated requests are routed to the standalone GET stream.
+    ///   The transport keeps a message that comes before that stream, and gives it to the
+    ///   first one.
     public func send(_ data: Data) async throws {
         guard !terminated else {
             throw MCPError.connectionClosed
@@ -343,6 +345,15 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
         let (sseStream, sseContinuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
         standaloneSSEContinuation = sseContinuation
 
+        // Give the stream the messages that came before it. No stream got them:
+        // `standaloneSSEContinuation` stays set after the first standalone
+        // stream, so this code runs one time for each session. They go before
+        // the priming event, so that its ID tells that the client has them.
+        for event in storedEvents where event.streamID == standaloneStreamID {
+            guard let message = event.message else { continue }
+            sseContinuation.yield(SSEEvent.message(data: message, id: event.eventID).formatted())
+        }
+
         // Extract protocol version for priming event
         let protocolVersion = request.header(HTTPHeaderName.protocolVersion) ?? Version.latest
 
@@ -419,7 +430,7 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
         let eventID = storeEvent(streamID: standaloneStreamID, message: data)
 
         guard let continuation = standaloneSSEContinuation else {
-            logger.debug("No standalone GET stream connected, message stored for replay")
+            logger.debug("No standalone GET stream connected, message stored for the first one")
             return
         }
 

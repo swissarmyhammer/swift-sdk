@@ -1479,6 +1479,51 @@ import Testing
                 await client.disconnect()
             }
 
+            @Test("A call works with a server that has no event stream", .httpClientTransportSetup)
+            func testCallAfterTheServerRefusedTheEventStream() async throws {
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [MockURLProtocol.self]
+                let transport = HTTPClientTransport(
+                    endpoint: testEndpoint, configuration: configuration, streaming: true, logger: nil)
+                let client = Client(name: "TestClient", version: "1.0.0")
+                let (refusals, refused) = AsyncStream<Void>.makeStream()
+
+                await MockURLProtocol.requestHandlerStorage.setHandler { [testEndpoint] request in
+                    func answer(_ statusCode: Int, _ data: Data = Data()) -> (HTTPURLResponse, Data) {
+                        let response = HTTPURLResponse(
+                            url: testEndpoint, statusCode: statusCode, httpVersion: "HTTP/1.1",
+                            headerFields: [
+                                "Content-Type": "application/json", "MCP-Session-Id": "no-event-stream",
+                            ])!
+                        return (response, data)
+                    }
+                    guard request.httpMethod == "POST" else {
+                        refused.yield()
+                        return answer(405)
+                    }
+                    let json = try JSONSerialization.jsonObject(with: request.readBody() ?? Data())
+                    let message = json as? [String: Any]
+                    guard let id = message?["id"] as? String else { return answer(202) }
+                    if message?["method"] as? String == "initialize" {
+                        let result = Initialize.Result(
+                            protocolVersion: Version.latest, capabilities: .init(tools: .init()),
+                            serverInfo: .init(name: "Mock Server", version: "0.0.1"), instructions: nil)
+                        return answer(
+                            200, try JSONEncoder().encode(Initialize.response(id: .string(id), result: result)))
+                    }
+                    let result = CallTool.Result(content: [.text(text: "42", annotations: nil, _meta: nil)])
+                    return answer(200, try JSONEncoder().encode(CallTool.response(id: .string(id), result: result)))
+                }
+
+                _ = try await client.connect(transport: transport)
+                var iterator = refusals.makeAsyncIterator()
+                _ = await iterator.next()
+                let result = try await client.callTool(name: "calculator")
+
+                #expect(result.content == [.text(text: "42", annotations: nil, _meta: nil)])
+                await client.disconnect()
+            }
+
             @Test("Request modifier functionality", .httpClientTransportSetup)
             func testRequestModifier() async throws {
                 let testEndpoint = URL(string: "https://api.example.com/mcp")!
