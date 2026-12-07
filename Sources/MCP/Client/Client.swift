@@ -181,6 +181,11 @@ public actor Client {
 
     /// A dictionary of type-erased pending requests, keyed by request ID
     private var pendingRequests: [ID: AnyPendingRequest] = [:]
+    /// The tasks that answer the requests of the server, by the ID of each request.
+    ///
+    /// Each task removes itself at its end. A `notifications/cancelled` for an ID
+    /// cancels the task of that ID, and a disconnect cancels each task.
+    private var incomingRequestTasks: [ID: Task<Void, Never>] = [:]
     // Add reusable JSON encoder/decoder
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -230,7 +235,7 @@ public actor Client {
                         } else if let response = try? decoder.decode(AnyResponse.self, from: data) {
                             await handleResponse(response)
                         } else if let request = try? decoder.decode(AnyRequest.self, from: data) {
-                            await handleIncomingRequest(request)
+                            handleIncomingRequest(request)
                         } else if let message = try? decoder.decode(AnyMessage.self, from: data) {
                             await handleMessage(message)
                         } else {
@@ -253,6 +258,7 @@ public actor Client {
                     break
                 }
             } while true
+            await self.endIncomingRequestTasks()
             await self.logger?.debug("Client message handling loop task is terminating.")
         }
 
@@ -271,12 +277,15 @@ public actor Client {
                 ]
             )
 
+            guard let requestId = requestId else { return }
+
             // Remove the pending request and resume with cancellation error
-            if let requestId = requestId,
-                let pendingRequest = await self.removePendingRequest(id: requestId)
-            {
+            if let pendingRequest = await self.removePendingRequest(id: requestId) {
                 pendingRequest.resume(throwing: CancellationError())
             }
+
+            // Cancel the handler that answers a request of the server with this ID
+            await self.cancelIncomingRequest(id: requestId)
         }
 
         // Automatically initialize after connecting
@@ -321,6 +330,10 @@ public actor Client {
         _ = await taskToCancel?.value
         await logger?.debug("Client message loop task finished.")
 
+        // The loop has ended, so it starts no more handler tasks.
+        await endIncomingRequestTasks()
+        await logger?.debug("Handlers of server requests finished.")
+
         await logger?.debug("Client disconnect complete.")
     }
 
@@ -338,6 +351,21 @@ public actor Client {
     }
 
     /// Register a handler for server-to-client requests
+    ///
+    /// Each request of the server runs its handler in its own task. So, the
+    /// handlers of different requests run at the same time, and they can end in
+    /// any order: the responses do not always go in the order of the requests.
+    /// While a handler waits (for example, for a user), the client reads the
+    /// other messages of the server.
+    ///
+    /// A `notifications/cancelled` for the ID of a request cancels the task of
+    /// its handler, and the client sends no response for that request. A
+    /// disconnect cancels each handler task and waits for its end.
+    ///
+    /// - Parameters:
+    ///   - type: The method that the handler answers.
+    ///   - handler: The closure that makes the result for the parameters of a request.
+    /// - Returns: Self for method chaining
     @discardableResult
     public func withMethodHandler<M: Method>(
         _ type: M.Type,
@@ -811,6 +839,10 @@ public actor Client {
     /// 4. Client reviews the completion (via this handler)
     /// 5. Client returns the result to the server
     ///
+    /// The handler runs in its own task, at the same time as the handlers of
+    /// other requests, and the handlers can end in any order. See
+    /// ``withMethodHandler(_:handler:)``.
+    ///
     /// - Parameter handler: A closure that processes sampling requests and returns completions
     /// - Returns: Self for method chaining
     /// - SeeAlso: https://modelcontextprotocol.io/docs/concepts/sampling#how-sampling-works
@@ -831,6 +863,10 @@ public actor Client {
     /// ongoing interactions. Clients remain in control by mediating the prompt,
     /// collecting the response, and returning the chosen action to the server.
     ///
+    /// The handler runs in its own task, at the same time as the handlers of
+    /// other requests, and the handlers can end in any order. See
+    /// ``withMethodHandler(_:handler:)``.
+    ///
     /// - Parameter handler: A closure that processes elicitation requests and returns user actions
     /// - Returns: Self for method chaining
     /// - SeeAlso: https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation
@@ -850,6 +886,10 @@ public actor Client {
     /// Roots define filesystem boundaries that servers can operate within.
     /// Unlike other MCP features, roots use bidirectional communication where
     /// servers send requests TO clients to discover available roots.
+    ///
+    /// The handler runs in its own task, at the same time as the handlers of
+    /// other requests, and the handlers can end in any order. See
+    /// ``withMethodHandler(_:handler:)``.
     ///
     /// - Parameter handler: A closure that returns the list of available roots
     /// - Returns: Self for method chaining
@@ -1007,40 +1047,85 @@ public actor Client {
         }
     }
 
-    private func handleIncomingRequest(_ request: Request<AnyMethod>) async {
+    /// Starts the task that answers a request of the server, and returns at once.
+    ///
+    /// The message loop does not wait for the handler. So, the handlers of
+    /// different requests run at the same time and can end in any order, and the
+    /// loop reads the next message while a handler waits. The task stays in
+    /// `incomingRequestTasks` until its end, so that a cancel or a disconnect
+    /// can find it.
+    ///
+    /// - Parameter request: The request of the server.
+    private func handleIncomingRequest(_ request: Request<AnyMethod>) {
+        incomingRequestTasks[request.id] = Task {
+            await answer(request)
+            incomingRequestTasks[request.id] = nil
+        }
+    }
+
+    /// Runs the handler of a request of the server and sends its response.
+    ///
+    /// MCP 2025-11-25, `/basic/utilities/cancellation`: the receiver of a cancel
+    /// SHOULD not respond to the cancelled request. So, when the task is
+    /// cancelled, this function sends no response.
+    ///
+    /// - Parameter request: The request of the server.
+    private func answer(_ request: Request<AnyMethod>) async {
         await logger?.trace(
             "Processing incoming request from server",
             metadata: ["method": "\(request.method)", "id": "\(request.id)"])
 
-        guard let handler = methodHandlers[request.method] else {
+        let response: Response<AnyMethod>
+        if let handler = methodHandlers[request.method] {
+            do {
+                response = try await handler(request)
+            } catch {
+                let mcpError =
+                    error as? MCPError ?? MCPError.internalError(error.localizedDescription)
+                response = AnyMethod.response(id: request.id, error: mcpError)
+            }
+        } else {
             await logger?.warning(
                 "No handler registered for method",
                 metadata: ["method": "\(request.method)"])
             let error = MCPError.methodNotFound("Unknown method: \(request.method)")
-            let response = AnyMethod.response(id: request.id, error: error)
-            do {
-                try await send(response)
-            } catch {
-                await logger?.error(
-                    "Failed to send error response",
-                    metadata: ["error": "\(error)"])
-            }
+            response = AnyMethod.response(id: request.id, error: error)
+        }
+
+        guard !Task.isCancelled else {
+            await logger?.debug(
+                "Request of the server cancelled; no response",
+                metadata: ["method": "\(request.method)", "id": "\(request.id)"])
             return
         }
 
         do {
-            let response = try await handler(request)
             try await send(response)
         } catch {
-            let mcpError = error as? MCPError ?? MCPError.internalError(error.localizedDescription)
-            let response = AnyMethod.response(id: request.id, error: mcpError)
-            do {
-                try await send(response)
-            } catch {
-                await logger?.error(
-                    "Failed to send error response",
-                    metadata: ["error": "\(error)"])
-            }
+            await logger?.error(
+                "Failed to send response",
+                metadata: ["error": "\(error)"])
+        }
+    }
+
+    /// Cancels the task that answers the request of the server with the given ID.
+    ///
+    /// The task stays in `incomingRequestTasks` until its end.
+    ///
+    /// - Parameter id: The ID of the request of the server.
+    private func cancelIncomingRequest(id: ID) {
+        incomingRequestTasks[id]?.cancel()
+    }
+
+    /// Cancels each task that answers a request of the server, and waits for its end.
+    private func endIncomingRequestTasks() async {
+        let tasks = incomingRequestTasks.values
+        incomingRequestTasks = [:]
+        for task in tasks {
+            task.cancel()
+        }
+        for task in tasks {
+            await task.value
         }
     }
 
