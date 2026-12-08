@@ -185,8 +185,9 @@ public actor Client {
     /// message loop that started each task and the ID of its request.
     ///
     /// Each task removes its own entry at its end. A `notifications/cancelled`
-    /// for an ID cancels the task of that ID in the current generation. At its
-    /// end, a message loop cancels the tasks of its own generation and no other.
+    /// for an ID cancels the task of that ID in the generation of the loop that
+    /// read it. At its end, a message loop cancels the tasks of its own
+    /// generation and no other.
     private var incomingRequestTasks: [IncomingRequestKey: Task<Void, Never>] = [:]
 
     /// The generation of the current message loop. Each `connect` adds 1.
@@ -256,6 +257,7 @@ public actor Client {
                         } else if let request = try? decoder.decode(AnyRequest.self, from: data) {
                             await handleIncomingRequest(request, generation: generation)
                         } else if let message = try? decoder.decode(AnyMessage.self, from: data) {
+                            cancelIncomingRequest(of: data, generation: generation)
                             await handleMessage(message)
                         } else {
                             var metadata: Logger.Metadata = [:]
@@ -298,13 +300,12 @@ public actor Client {
 
             guard let requestId = requestId else { return }
 
-            // Remove the pending request and resume with cancellation error
+            // Remove the pending request and resume with cancellation error.
+            // The message loop cancels the handler of a request of the server
+            // before this handler runs, with the generation of that loop.
             if let pendingRequest = await self.removePendingRequest(id: requestId) {
                 pendingRequest.resume(throwing: CancellationError())
             }
-
-            // Cancel the handler that answers a request of the server with this ID
-            await self.cancelIncomingRequest(id: requestId)
         }
 
         // Automatically initialize after connecting
@@ -1173,15 +1174,24 @@ public actor Client {
         }
     }
 
-    /// Cancels the task of the current generation that answers the request of
-    /// the server with the given ID.
+    /// Cancels the handler task that a `notifications/cancelled` names, when
+    /// `data` is such a notification.
     ///
-    /// Only the current message loop reads messages: a loop that is cancelled
-    /// reads no more. The task stays in `incomingRequestTasks` until its end.
+    /// The message loop that read the notification gives its own generation, so
+    /// the cancel acts only on the tasks of that loop. An old loop can still
+    /// finish a message after a new connection started, and the new connection
+    /// can use the same request ID. The task stays in `incomingRequestTasks`
+    /// until its end.
     ///
-    /// - Parameter id: The ID of the request of the server.
-    private func cancelIncomingRequest(id: ID) {
-        incomingRequestTasks[IncomingRequestKey(generation: loopGeneration, id: id)]?.cancel()
+    /// - Parameters:
+    ///   - data: The message that the loop read.
+    ///   - generation: The generation of the message loop that read the message.
+    private func cancelIncomingRequest(of data: Data, generation: Int) {
+        guard
+            let message = try? decoder.decode(Message<CancelledNotification>.self, from: data),
+            let id = message.params.requestId
+        else { return }
+        incomingRequestTasks[IncomingRequestKey(generation: generation, id: id)]?.cancel()
     }
 
     /// Waits for the end of each live task that answers a request of the server.
