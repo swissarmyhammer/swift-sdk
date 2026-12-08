@@ -422,6 +422,43 @@ struct ClientIncomingRequestTests {
         await client.disconnect()
     }
 
+    @Test("A notification with another method and the ID of a held request does not cancel its handler")
+    func otherNotificationDoesNotCancel() async throws {
+        let (gate, openGate) = AsyncStream<Void>.makeStream()
+        defer { openGate.finish() }
+        let (entries, enter) = AsyncStream<Void>.makeStream()
+        let (outcomes, outcome) = AsyncStream<String>.makeStream()
+        let server = try await Self.connectToRawServer { client in
+            await client.withRootsHandler {
+                enter.yield()
+                for await _ in gate {}
+                outcome.yield(Task.isCancelled ? Self.cancelled : Self.opened)
+                return Self.roots
+            }
+        }
+        var messages = server.messages.makeAsyncIterator()
+        try await server.send(ListRoots.request(id: Self.questionID))
+        var entered = entries.makeAsyncIterator()
+        try #require(await entered.next() != nil)
+
+        let notification: [String: Any] = [
+            "jsonrpc": "2.0", "method": "notifications/acme/progress",
+            "params": ["requestId": "\(Self.questionID)"],
+        ]
+        try await server.send(data: JSONSerialization.data(withJSONObject: notification))
+        // The client reads its messages in order. So, when the answer to this
+        // request comes, the client has handled the notification.
+        let syncID: ID = "sync"
+        try await server.send(Ping.request(id: syncID))
+        let sync = try #require(try await RawServer.nextResponse(&messages))
+        try #require(sync.id == "\(syncID)")
+
+        openGate.finish()
+        var outcomeIterator = outcomes.makeAsyncIterator()
+        #expect(await outcomeIterator.next() == Self.opened)
+        await server.client.disconnect()
+    }
+
     @Test("A disconnect cancels each held handler and returns after their end")
     func disconnectEndsHeldHandlers() async throws {
         let questionCount = 2
@@ -501,6 +538,13 @@ struct RawServer {
     /// - Parameter response: The response to send.
     func send<M: MCP.Method>(_ response: Response<M>) async throws {
         try await transport.send(JSONEncoder().encode(response))
+    }
+
+    /// Sends a message that the test wrote by hand to the client.
+    ///
+    /// - Parameter data: The message to send.
+    func send(data: Data) async throws {
+        try await transport.send(data)
     }
 
     /// Sends a notification to the client.

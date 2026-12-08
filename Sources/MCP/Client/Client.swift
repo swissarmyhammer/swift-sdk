@@ -257,7 +257,7 @@ public actor Client {
                         } else if let request = try? decoder.decode(AnyRequest.self, from: data) {
                             await handleIncomingRequest(request, generation: generation)
                         } else if let message = try? decoder.decode(AnyMessage.self, from: data) {
-                            cancelIncomingRequest(of: data, generation: generation)
+                            cancelIncomingRequest(of: message, data: data, generation: generation)
                             await handleMessage(message)
                         } else {
                             var metadata: Logger.Metadata = [:]
@@ -1175,7 +1175,11 @@ public actor Client {
     }
 
     /// Cancels the handler task that a `notifications/cancelled` names, when
-    /// `data` is such a notification.
+    /// `message` is such a notification.
+    ///
+    /// The method is checked before the decode: the decode of a message does not
+    /// compare the method, and the parameters ignore unknown keys. So, another
+    /// notification with a `requestId` must not cancel a handler.
     ///
     /// The message loop that read the notification gives its own generation, so
     /// the cancel acts only on the tasks of that loop. An old loop can still
@@ -1184,12 +1188,16 @@ public actor Client {
     /// until its end.
     ///
     /// - Parameters:
-    ///   - data: The message that the loop read.
+    ///   - message: The notification that the loop read.
+    ///   - data: The bytes of the notification.
     ///   - generation: The generation of the message loop that read the message.
-    private func cancelIncomingRequest(of data: Data, generation: Int) {
+    private func cancelIncomingRequest(
+        of message: AnyMessage, data: Data, generation: Int
+    ) {
         guard
-            let message = try? decoder.decode(Message<CancelledNotification>.self, from: data),
-            let id = message.params.requestId
+            message.method == CancelledNotification.name,
+            let cancel = try? decoder.decode(Message<CancelledNotification>.self, from: data),
+            let id = cancel.params.requestId
         else { return }
         incomingRequestTasks[IncomingRequestKey(generation: generation, id: id)]?.cancel()
     }
