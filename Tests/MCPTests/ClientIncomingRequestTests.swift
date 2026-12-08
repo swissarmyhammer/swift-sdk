@@ -12,10 +12,11 @@ import Testing
 /// `ClientTests`.
 ///
 /// Each wait of a test body ends on that cancel, so the test fails and does not
-/// hang: the test waits only on an `AsyncStream`, on a request of the server, or
-/// on a handler that a gate holds after the test opened that gate. A handler can
-/// wait on a ``Gate``, which a cancel does not open. That wait is the purpose of
-/// the gate: it shows a handler that does not stop on a cancel.
+/// hang: the test waits only on an `AsyncStream`, on a request of the server, on
+/// a task through ``value(of:)``, which passes the cancel to the task, or on a
+/// handler that a gate holds after the test opened that gate. A handler can wait
+/// on a ``Gate``, which a cancel does not open. That wait is the purpose of the
+/// gate: it shows a handler that does not stop on a cancel.
 @Suite("Client incoming request tests", .timeLimit(.minutes(1)))
 struct ClientIncomingRequestTests {
     /// The roots that the roots handler of the client gives.
@@ -69,12 +70,21 @@ struct ClientIncomingRequestTests {
     static func connectToRawServer(
         registering register: (Client) async -> Void
     ) async throws -> RawServer {
-        let (clientSide, serverSide) = await InMemoryTransport.createConnectedPair()
-        try await serverSide.connect()
-        let messages = await serverSide.receive()
         let client = Client(
             name: "AnsweringClient", version: "1.0", capabilities: .init(roots: .init()))
         await register(client)
+        return try await connectToRawServer(client)
+    }
+
+    /// Connects `client` to a new raw server. A client that disconnected can
+    /// connect again in this way.
+    ///
+    /// - Parameter client: The client to connect.
+    /// - Returns: The connected raw server.
+    static func connectToRawServer(_ client: Client) async throws -> RawServer {
+        let (clientSide, serverSide) = await InMemoryTransport.createConnectedPair()
+        try await serverSide.connect()
+        let messages = await serverSide.receive()
         let connecting = Task { try await client.connect(transport: clientSide) }
         var iterator = messages.makeAsyncIterator()
         let initializeData = try #require(try await iterator.next())
@@ -86,7 +96,7 @@ struct ClientIncomingRequestTests {
                 result: .init(
                     protocolVersion: Version.latest, capabilities: .init(),
                     serverInfo: .init(name: "RawServer", version: "1.0"), instructions: nil)))
-        _ = try await connecting.value
+        _ = try await value(of: connecting)
         return server
     }
 
@@ -98,6 +108,19 @@ struct ClientIncomingRequestTests {
         let (held, keep) = AsyncStream<Void>.makeStream()
         defer { keep.finish() }
         for await _ in held {}
+    }
+
+    /// Waits for the value of `task`. A cancel of the caller cancels `task`, so
+    /// that a task that stops on a cancel ends the wait.
+    ///
+    /// - Parameter task: The task to wait for.
+    /// - Returns: The value of the task.
+    static func value<T: Sendable>(of task: Task<T, Error>) async throws -> T {
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// Asks the client a question that a held handler answers.
@@ -133,7 +156,7 @@ struct ClientIncomingRequestTests {
         #expect(roots == Self.roots)
 
         openGate.finish()
-        #expect(try await asking.value.action == .decline)
+        #expect(try await Self.value(of: asking).action == .decline)
         await connection.client.disconnect()
         await connection.server.stop()
     }
@@ -164,7 +187,7 @@ struct ClientIncomingRequestTests {
         asking.cancel()
         var cancelIterator = cancels.makeAsyncIterator()
         #expect(await cancelIterator.next() != nil)
-        await #expect(throws: CancellationError.self) { try await asking.value }
+        await #expect(throws: CancellationError.self) { try await Self.value(of: asking) }
 
         await release.open()
         await connection.client.waitForIncomingRequestTasks()
@@ -177,8 +200,10 @@ struct ClientIncomingRequestTests {
     func duplicateIDOfLiveRequest() async throws {
         let (entries, enter) = AsyncStream<Void>.makeStream()
         let (outcomes, outcome) = AsyncStream<String>.makeStream()
+        let handlerEntries = Counter()
         let server = try await Self.connectToRawServer { client in
             await client.withRootsHandler {
+                await handlerEntries.increment()
                 enter.yield()
                 await Self.holdUntilCancelled()
                 outcome.yield(Task.isCancelled ? Self.cancelled : Self.opened)
@@ -198,6 +223,118 @@ struct ClientIncomingRequestTests {
         var outcomeIterator = outcomes.makeAsyncIterator()
         #expect(await outcomeIterator.next() == Self.cancelled)
         await server.client.disconnect()
+        #expect(await handlerEntries.count == 1)
+    }
+
+    @Test("The end of an old handler does not remove the entry of a new request with the same ID")
+    func oldHandlerKeepsNewEntry() async throws {
+        let release = Gate()
+        let handlerEntries = Counter()
+        let (entries, enter) = AsyncStream<Void>.makeStream()
+        let (cancels, cancel) = AsyncStream<Void>.makeStream()
+        let (outcomes, outcome) = AsyncStream<String>.makeStream()
+        let oldServer = try await Self.connectToRawServer { client in
+            await client.withRootsHandler {
+                let isOld = await handlerEntries.increment() == 1
+                enter.yield()
+                if isOld {
+                    // The old handler does not stop on the cancel of the disconnect.
+                    await withTaskCancellationHandler {
+                        await release.wait()
+                    } onCancel: {
+                        cancel.yield()
+                    }
+                } else {
+                    await Self.holdUntilCancelled()
+                    outcome.yield(Task.isCancelled ? Self.cancelled : Self.opened)
+                }
+                return Self.roots
+            }
+        }
+        let client = oldServer.client
+        try await oldServer.send(ListRoots.request(id: Self.questionID))
+        var entered = entries.makeAsyncIterator()
+        try #require(await entered.next() != nil)
+
+        let (disconnections, disconnected) = AsyncStream<Void>.makeStream()
+        let disconnecting = Task {
+            await client.disconnect()
+            disconnected.yield()
+        }
+        defer { disconnecting.cancel() }
+        // The old loop cancelled the old handler, and now waits for its end.
+        var cancelIterator = cancels.makeAsyncIterator()
+        try #require(await cancelIterator.next() != nil)
+
+        let newServer = try await Self.connectToRawServer(client)
+        try await newServer.send(ListRoots.request(id: Self.questionID))
+        try #require(await entered.next() != nil)
+        await release.open()
+        var disconnectIterator = disconnections.makeAsyncIterator()
+        try #require(await disconnectIterator.next() != nil)
+
+        // The cancel finds the new handler only when its entry is still in the table.
+        try await newServer.send(CancelledNotification.message(.init(requestId: Self.questionID)))
+        var outcomeIterator = outcomes.makeAsyncIterator()
+        #expect(await outcomeIterator.next() == Self.cancelled)
+        await client.disconnect()
+    }
+
+    @Test("The late end of an old message loop does not cancel the handlers of a new connection")
+    func lateEndOfOldLoopKeepsNewHandlers() async throws {
+        let marker = "old loop ended"
+        let release = Gate()
+        let (notices, notice) = AsyncStream<Void>.makeStream()
+        let (entries, enter) = AsyncStream<Void>.makeStream()
+        let (outcomes, outcome) = AsyncStream<String>.makeStream()
+        let oldServer = try await Self.connectToRawServer { client in
+            // The old loop runs this handler inline, so the gate holds the old loop.
+            await client.onNotification(LogMessageNotification.self) { _ in
+                notice.yield()
+                await release.wait()
+            }
+            await client.withRootsHandler {
+                enter.yield()
+                await Self.holdUntilCancelled()
+                outcome.yield(Task.isCancelled ? Self.cancelled : Self.opened)
+                return Self.roots
+            }
+        }
+        let client = oldServer.client
+        try await oldServer.send(
+            LogMessageNotification.message(.init(level: .info, logger: nil, data: "hold")))
+        var noticeIterator = notices.makeAsyncIterator()
+        try #require(await noticeIterator.next() != nil)
+
+        let (disconnections, disconnected) = AsyncStream<Void>.makeStream()
+        let disconnecting = Task {
+            await client.disconnect()
+            disconnected.yield()
+        }
+        defer { disconnecting.cancel() }
+        // The stream of the old server ends when the disconnect closed the old
+        // transport. Then the disconnect has the old state, and a connect is safe.
+        var oldMessages = oldServer.messages.makeAsyncIterator()
+        await #expect(throws: (any Error).self) {
+            while try await oldMessages.next() != nil {}
+        }
+
+        let newServer = try await Self.connectToRawServer(client)
+        try await newServer.send(ListRoots.request(id: Self.questionID))
+        var entered = entries.makeAsyncIterator()
+        try #require(await entered.next() != nil)
+
+        // The old loop continues, ends, and cancels the handlers of its own connection.
+        await release.open()
+        var disconnectIterator = disconnections.makeAsyncIterator()
+        try #require(await disconnectIterator.next() != nil)
+        outcome.yield(marker)
+
+        try await newServer.send(CancelledNotification.message(.init(requestId: Self.questionID)))
+        var outcomeIterator = outcomes.makeAsyncIterator()
+        #expect(await outcomeIterator.next() == marker)
+        #expect(await outcomeIterator.next() == Self.cancelled)
+        await client.disconnect()
     }
 
     @Test("A disconnect cancels each held handler and returns after their end")
@@ -244,7 +381,7 @@ struct ClientIncomingRequestTests {
         #expect(await events.entries == ["released", "ended", "ended", "disconnected"])
         await connection.server.stop()
         for asking in askings {
-            await #expect(throws: (any Error).self) { try await asking.value }
+            await #expect(throws: (any Error).self) { try await Self.value(of: asking) }
         }
     }
 }
@@ -385,6 +522,21 @@ actor Gate {
             waiter.resume()
         }
         waiters = []
+    }
+}
+
+/// A count that tasks can increase at the same time.
+actor Counter {
+    /// The count.
+    private(set) var count = 0
+
+    /// Adds 1 to the count.
+    ///
+    /// - Returns: The count after the addition.
+    @discardableResult
+    func increment() -> Int {
+        count += 1
+        return count
     }
 }
 

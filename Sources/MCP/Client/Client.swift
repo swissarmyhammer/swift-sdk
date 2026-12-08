@@ -2,7 +2,6 @@ import Logging
 
 import struct Foundation.Data
 import struct Foundation.Date
-import struct Foundation.UUID
 import class Foundation.JSONDecoder
 import class Foundation.JSONEncoder
 
@@ -182,20 +181,27 @@ public actor Client {
 
     /// A dictionary of type-erased pending requests, keyed by request ID
     private var pendingRequests: [ID: AnyPendingRequest] = [:]
-    /// The tasks that answer the requests of the server, by the ID of each request.
+    /// The tasks that answer the requests of the server, by the generation of the
+    /// message loop that started each task and the ID of its request.
     ///
-    /// Each task removes its own entry at its end, and no other entry. A
-    /// `notifications/cancelled` for an ID cancels the task of that ID, and a
-    /// disconnect cancels each task.
-    private var incomingRequestTasks: [ID: IncomingRequestTask] = [:]
+    /// Each task removes its own entry at its end. A `notifications/cancelled`
+    /// for an ID cancels the task of that ID in the current generation. At its
+    /// end, a message loop cancels the tasks of its own generation and no other.
+    private var incomingRequestTasks: [IncomingRequestKey: Task<Void, Never>] = [:]
 
-    /// A task that answers a request of the server, and the token that names it.
-    private struct IncomingRequestTask {
-        /// The token that names the task. Two tasks always have different tokens,
-        /// also when their requests have the same ID.
-        let token: UUID
-        /// The task.
-        let task: Task<Void, Never>
+    /// The generation of the current message loop. Each `connect` adds 1.
+    private var loopGeneration = 0
+
+    /// The key of a task that answers a request of the server.
+    ///
+    /// Two connections can use the same request ID, and the handler of an old
+    /// connection can still run when a new connection starts. The generation
+    /// keeps the two entries apart.
+    private struct IncomingRequestKey: Hashable {
+        /// The generation of the message loop that started the task.
+        let generation: Int
+        /// The ID of the request.
+        let id: ID
     }
     // Add reusable JSON encoder/decoder
     private let encoder = JSONEncoder()
@@ -228,6 +234,8 @@ public actor Client {
             "Client connected", metadata: ["name": "\(name)", "version": "\(version)"])
 
         // Start message handling loop
+        loopGeneration += 1
+        let generation = loopGeneration
         task = Task {
             guard let connection = self.connection else { return }
             repeat {
@@ -246,7 +254,7 @@ public actor Client {
                         } else if let response = try? decoder.decode(AnyResponse.self, from: data) {
                             await handleResponse(response)
                         } else if let request = try? decoder.decode(AnyRequest.self, from: data) {
-                            await handleIncomingRequest(request)
+                            await handleIncomingRequest(request, generation: generation)
                         } else if let message = try? decoder.decode(AnyMessage.self, from: data) {
                             await handleMessage(message)
                         } else {
@@ -269,7 +277,7 @@ public actor Client {
                     break
                 }
             } while true
-            await self.endIncomingRequestTasks()
+            await self.endIncomingRequestTasks(generation: generation)
             await self.logger?.debug("Client message handling loop task is terminating.")
         }
 
@@ -341,9 +349,9 @@ public actor Client {
         _ = await taskToCancel?.value
         await logger?.debug("Client message loop task finished.")
         // The loop cancels each handler task and waits for its end before
-        // the loop ends, so no handler task is live now. This function does not
-        // read `incomingRequestTasks` here: after the awaits above, the table can
-        // hold the tasks of a new connection.
+        // the loop ends, so no handler task of this connection is live now.
+        // This function does not read `incomingRequestTasks` here: after the
+        // awaits above, the table can hold the tasks of a new connection.
 
         await logger?.debug("Client disconnect complete.")
     }
@@ -1071,29 +1079,35 @@ public actor Client {
         }
     }
 
-    /// Starts the task that answers a request of the server, and returns at once.
+    /// Starts the task that answers a request of the server.
     ///
-    /// The message loop does not wait for the handler. So, the handlers of
-    /// different requests run at the same time and can end in any order, and the
+    /// This function returns before the handler ends. It waits only for the send
+    /// of the error response for a duplicate ID. So, the handlers of different
+    /// requests run at the same time and can end in any order, and the message
     /// loop reads the next message while a handler waits. The task stays in
-    /// `incomingRequestTasks` until its end, so that a cancel or a disconnect
-    /// can find it.
+    /// `incomingRequestTasks` until its end, so that a cancel or the end of the
+    /// loop can find it.
     ///
-    /// When a live task already answers a request with the same ID, this function
-    /// starts no task and sends an error response for that ID.
+    /// When a live task of the same generation already answers a request with the
+    /// same ID, this function starts no task and sends an error response for that ID.
     ///
-    /// - Parameter request: The request of the server.
-    private func handleIncomingRequest(_ request: Request<AnyMethod>) async {
-        guard incomingRequestTasks[request.id] == nil else {
+    /// - Parameters:
+    ///   - request: The request of the server.
+    ///   - generation: The generation of the message loop that read the request.
+    private func handleIncomingRequest(
+        _ request: Request<AnyMethod>, generation: Int
+    ) async {
+        let key = IncomingRequestKey(generation: generation, id: request.id)
+        guard incomingRequestTasks[key] == nil else {
             await rejectDuplicate(request)
             return
         }
-        let token = UUID()
-        let task = Task {
+        // Only this task can have this key until its end: the loop of the
+        // generation refuses a duplicate ID, and adds no task after its end.
+        incomingRequestTasks[key] = Task {
             await answer(request)
-            removeIncomingRequestTask(id: request.id, token: token)
+            incomingRequestTasks[key] = nil
         }
-        incomingRequestTasks[request.id] = IncomingRequestTask(token: token, task: task)
     }
 
     /// Sends an error response for a request whose ID a live request already has.
@@ -1112,16 +1126,6 @@ public actor Client {
                 "Failed to send error response",
                 metadata: ["error": "\(error)"])
         }
-    }
-
-    /// Removes the entry of a task that ended, when the entry still holds that task.
-    ///
-    /// - Parameters:
-    ///   - id: The ID of the request that the task answered.
-    ///   - token: The token of the task.
-    private func removeIncomingRequestTask(id: ID, token: UUID) {
-        guard incomingRequestTasks[id]?.token == token else { return }
-        incomingRequestTasks[id] = nil
     }
 
     /// Runs the handler of a request of the server and sends its response.
@@ -1169,13 +1173,15 @@ public actor Client {
         }
     }
 
-    /// Cancels the task that answers the request of the server with the given ID.
+    /// Cancels the task of the current generation that answers the request of
+    /// the server with the given ID.
     ///
-    /// The task stays in `incomingRequestTasks` until its end.
+    /// Only the current message loop reads messages: a loop that is cancelled
+    /// reads no more. The task stays in `incomingRequestTasks` until its end.
     ///
     /// - Parameter id: The ID of the request of the server.
     private func cancelIncomingRequest(id: ID) {
-        incomingRequestTasks[id]?.task.cancel()
+        incomingRequestTasks[IncomingRequestKey(generation: loopGeneration, id: id)]?.cancel()
     }
 
     /// Waits for the end of each live task that answers a request of the server.
@@ -1183,16 +1189,24 @@ public actor Client {
     /// This function does not cancel a task. A test uses it to know that each
     /// message that a handler task can send is sent.
     func waitForIncomingRequestTasks() async {
-        let tasks = incomingRequestTasks.values.map(\.task)
+        let tasks = incomingRequestTasks.values
         for task in tasks {
             await task.value
         }
     }
 
-    /// Cancels each task that answers a request of the server, and waits for its end.
-    private func endIncomingRequestTasks() async {
-        let tasks = incomingRequestTasks.values.map(\.task)
-        incomingRequestTasks = [:]
+    /// Cancels each task of one generation that answers a request of the server,
+    /// and waits for its end.
+    ///
+    /// The tasks of other generations stay: they belong to a new connection.
+    ///
+    /// - Parameter generation: The generation of the message loop that ends.
+    private func endIncomingRequestTasks(generation: Int) async {
+        let ending = incomingRequestTasks.filter { $0.key.generation == generation }
+        for key in ending.keys {
+            incomingRequestTasks[key] = nil
+        }
+        let tasks = ending.values
         for task in tasks {
             task.cancel()
         }
